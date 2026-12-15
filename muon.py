@@ -116,6 +116,10 @@ class MuonAdamW(torch.optim.Optimizer):
                 buckets.setdefault(key, []).append((p, offset, rows))
                 offset += rows
         self._buckets = list(buckets.values())
+        if compile_ns:
+            torch._dynamo.config.cache_size_limit = max(
+                torch._dynamo.config.cache_size_limit, len(self._buckets) + 8
+            )
         self._lr = torch.zeros((), device=hidden[0].device, dtype=torch.float32)
         self.record_diagnostics = False
         self._diagnostics = {}
