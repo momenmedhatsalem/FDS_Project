@@ -42,6 +42,9 @@ class KVGenerator:
                        torch.empty(shape, device=weight.device, dtype=weight.dtype))
                       for _ in model.blocks]
         self.token = torch.zeros((batch_size, 1), device=weight.device, dtype=torch.long)
+        self.prev_token = torch.full(
+            (batch_size, 1), model.cfg.bigram_bos_id, device=weight.device, dtype=torch.long
+        )
         self.decode = (torch.compile(model.forward_cached, fullgraph=True, dynamic=False,
                                      mode="max-autotune-no-cudagraphs")
                        if compile_decode else model.forward_cached)
@@ -69,7 +72,8 @@ class KVGenerator:
 
     @torch.inference_mode()
     def _decode_step(self):
-        logits = self.decode(self.token, self.cache, self.lengths)
+        logits = self.decode(self.token, self.cache, self.lengths, self.prev_token)
+        self.prev_token.copy_(self.token)
         self.token.copy_(self._sample(logits))
 
     @torch.inference_mode()
@@ -85,20 +89,29 @@ class KVGenerator:
             if self.compile_decode:
                 prompt = torch.zeros((self.batch_size, self.prefill_chunk_size),
                                      device=self.token.device, dtype=torch.long)
+                prev = torch.full(
+                    (self.batch_size, 1),
+                    self.model.cfg.bigram_bos_id,
+                    device=self.token.device,
+                    dtype=torch.long,
+                )
                 self.lengths.zero_()
-                self.decode(prompt, self.cache, self.lengths)
+                self.decode(prompt, self.cache, self.lengths, prev)
             for _ in range(3):
                 self.lengths.zero_()
+                self.prev_token.fill_(self.model.cfg.bigram_bos_id)
                 self._decode_step()
         torch.cuda.current_stream(self.token.device).wait_stream(stream)
         if self.use_cuda_graph:
             self.lengths.zero_()
+            self.prev_token.fill_(self.model.cfg.bigram_bos_id)
             stream.wait_stream(torch.cuda.current_stream(self.token.device))
             self.graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(self.graph, stream=stream):
                 self._decode_step()
             torch.cuda.current_stream(self.token.device).wait_stream(stream)
         self.lengths.zero_()
+        self.prev_token.fill_(self.model.cfg.bigram_bos_id)
         self.prepared = True
 
     @torch.inference_mode()
@@ -116,6 +129,12 @@ class KVGenerator:
             raise ValueError("Prompt plus generated tokens must fit max_seq_len")
         self.prepare()
         self.lengths.zero_()
+        prev = torch.full(
+            (self.batch_size, 1),
+            self.model.cfg.bigram_bos_id,
+            device=self.token.device,
+            dtype=torch.long,
+        )
         # Bound temporary activations separately from the persistent KV cache.
         for offset in range(0, input_ids.shape[1], self.prefill_chunk_size):
             chunk = input_ids[:, offset:offset + self.prefill_chunk_size].contiguous()
@@ -123,7 +142,9 @@ class KVGenerator:
             # stay eager to avoid a new compilation for every prompt length.
             forward = (self.decode if chunk.shape[1] == self.prefill_chunk_size
                        else self.model.forward_cached)
-            logits = forward(chunk, self.cache, self.lengths)
+            logits = forward(chunk, self.cache, self.lengths, prev)
+            prev.copy_(chunk[:, -1:])
+        self.prev_token.copy_(prev)
         self.token.copy_(self._sample(logits))
         output = torch.empty((self.batch_size, max_new_tokens),
                              device=self.token.device, dtype=torch.long)

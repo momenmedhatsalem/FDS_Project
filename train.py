@@ -217,6 +217,16 @@ def parse_args():
     p.add_argument("--device", default="auto", help="auto, cuda, mps, cpu, cuda:0, ...")
     p.add_argument("--dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
 
+    p.add_argument(
+        "--bigram-mode",
+        choices=["off", "causal", "unigram_ablation"],
+        default="off",
+        help="Optional hashed bigram token memory (Track A Bigram-PLE)",
+    )
+    p.add_argument("--bigram-buckets", type=int, default=0)
+    p.add_argument("--bigram-dim", type=int, default=192)
+    p.add_argument("--bigram-bos-id", type=int, default=32_759)
+
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--resume", type=Path, default=None)
     return p.parse_args()
@@ -509,17 +519,36 @@ def main():
         cfg = MiniPLEConfig.from_checkpoint(ckpt["model_config"])
         if cfg.vocab_size != vocab_size or cfg.max_seq_len != args.seq_len:
             raise ValueError("Resume vocabulary/context mismatch; keep data and --seq-len unchanged")
+        if args.bigram_mode != "off" and (
+            args.bigram_mode != cfg.bigram_mode
+            or args.bigram_buckets != cfg.bigram_buckets
+            or args.bigram_dim != cfg.bigram_dim
+            or args.bigram_bos_id != cfg.bigram_bos_id
+        ):
+            raise ValueError("Resume bigram configuration mismatch; keep bigram settings unchanged")
     else:
-        cfg = MiniPLEConfig(vocab_size=vocab_size, max_seq_len=args.seq_len)
+        cfg = MiniPLEConfig(
+            vocab_size=vocab_size,
+            max_seq_len=args.seq_len,
+            bigram_mode=args.bigram_mode,
+            bigram_buckets=args.bigram_buckets,
+            bigram_dim=args.bigram_dim,
+            bigram_bos_id=args.bigram_bos_id,
+        )
     cfg.attn_backend = args.attn
     cfg.loss_backend = args.loss_backend
     cfg.gradient_checkpointing = args.grad_checkpointing
     cfg.ce_chunk_size = args.ce_chunk_size
     raw_model = MiniPLE(cfg).to(device)
+    inventory = raw_model.parameter_inventory()
     print(f"device: {device}; autocast dtype: {dtype}")
     print(
         f"trainable parameters: {raw_model.num_parameters():,} "
         f"({raw_model.num_parameters()/1e6:.3f}M)"
+    )
+    print(
+        f"bigram memory: mode={cfg.bigram_mode}; buckets={cfg.bigram_buckets:,}; "
+        f"dim={cfg.bigram_dim}; params={inventory['bigram_parameters']:,}"
     )
     print(f"position encoding: local=RoPE; global={'NoPE' if cfg.global_nope else 'RoPE'}")
     print(f"attention layout: {cfg.attention_pattern}")
@@ -644,6 +673,10 @@ def main():
         "decay_data": "l3_mix",
         "decay_required_tokens": required_tokens,
         "dtype": str(dtype),
+        "bigram_mode": cfg.bigram_mode,
+        "bigram_buckets": cfg.bigram_buckets,
+        "bigram_dim": cfg.bigram_dim,
+        "bigram_bos_id": cfg.bigram_bos_id,
     }
 
     print(f"effective tokens/update: {tokens_per_step:,}")
@@ -731,6 +764,12 @@ def main():
                     f"Resume peak-LR mismatch: checkpoint={ckpt_lr}, current={schedule['lr']}. "
                     "Keep --lr unchanged when resuming/branching."
                 )
+            for key in ("bigram_mode", "bigram_buckets", "bigram_dim", "bigram_bos_id"):
+                if key in ckpt_schedule and ckpt_schedule[key] != schedule[key]:
+                    raise ValueError(
+                        f"Resume bigram mismatch for {key}: checkpoint={ckpt_schedule[key]}, "
+                        f"current={schedule[key]}"
+                    )
         start_step = int(ckpt["step"]) + 1
         restore_loader_states(
             ckpt.get("loader_states", {}),
@@ -772,7 +811,7 @@ def main():
     log_metrics(args.out_dir, "start", step=start_step, total_steps=total_steps,
                 resume=str(args.resume) if args.resume else None,
                 args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-                model_config=asdict(cfg), schedule=schedule)
+                model_config=asdict(cfg), parameter_inventory=inventory, schedule=schedule)
 
     for step in range(start_step, total_steps):
         lr_stage = "stable" if step < stage1_steps else "decay"

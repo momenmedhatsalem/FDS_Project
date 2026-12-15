@@ -10,6 +10,10 @@ stage1_tokens="${STAGE1_TOKENS:-2100000000}"
 decay_tokens="${DECAY_TOKENS:-900000000}"
 mix_start_tokens="${MIX_START_TOKENS:-1500000000}"
 warmup_tokens="${WARMUP_TOKENS:-10000000}"
+bigram_mode="${BIGRAM_MODE:-off}"
+bigram_buckets="${BIGRAM_BUCKETS:-0}"
+bigram_dim="${BIGRAM_DIM:-192}"
+bigram_bos_id="${BIGRAM_BOS_ID:-32759}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export TORCHINDUCTOR_COMPILE_THREADS="${TORCHINDUCTOR_COMPILE_THREADS:-4}"
 export PYTHONUNBUFFERED=1
@@ -59,6 +63,15 @@ while [[ -n "$(nvidia-smi -i "$gpu_id" --query-compute-apps=pid --format=csv,noh
   sleep 60
 done
 printf '%s\n' training >"$out_dir/status"
+extra_train_args=()
+if [[ "$bigram_mode" != "off" ]]; then
+  extra_train_args+=(
+    --bigram-mode "$bigram_mode"
+    --bigram-buckets "$bigram_buckets"
+    --bigram-dim "$bigram_dim"
+    --bigram-bos-id "$bigram_bos_id"
+  )
+fi
 "$python_bin" -u train.py --data-dir "$data_dir" --out-dir "$out_dir" \
   --stage1-tokens "$stage1_tokens" --decay-tokens "$decay_tokens" \
   --mix-start-tokens "$mix_start_tokens" \
@@ -68,5 +81,6 @@ printf '%s\n' training >"$out_dir/status"
   --sampled-softmax pr360 --full-softmax-at-decay \
   --compile --compile-mode max-autotune-no-cudagraphs \
   --log-interval 10 --eval-interval 250 --eval-sequences 128 --save-interval 1000 --seed 1337 \
+  ${extra_train_args[@]+"${extra_train_args[@]}"} \
   "$@" 2>&1 | tee -a "$out_dir/train.log"
 printf '%s\n' complete >"$out_dir/status"

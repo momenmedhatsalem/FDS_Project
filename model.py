@@ -65,6 +65,12 @@ class MiniPLEConfig:
 
     gradient_checkpointing: bool = False
 
+    # Hashed causal bigram token memory (Track A Bigram-PLE).
+    bigram_mode: str = "off"  # "off", "causal", or "unigram_ablation"
+    bigram_buckets: int = 0
+    bigram_dim: int = 192
+    bigram_bos_id: int = 32_759
+
     @classmethod
     def from_checkpoint(cls, config: dict) -> "MiniPLEConfig":
         if config.get("architecture_version") != 2:
@@ -98,6 +104,16 @@ class MiniPLEConfig:
             raise ValueError("attn_backend must be one of: auto, flash, sdpa")
         if self.loss_backend not in {"auto", "torch", "liger", "chunked"}:
             raise ValueError("loss_backend must be one of: auto, torch, liger, chunked")
+        if self.bigram_mode not in {"off", "causal", "unigram_ablation"}:
+            raise ValueError("bigram_mode must be one of: off, causal, unigram_ablation")
+        if self.bigram_mode == "off":
+            if self.bigram_buckets != 0:
+                raise ValueError("bigram_buckets must be 0 when bigram_mode='off'")
+        else:
+            if self.bigram_buckets <= 0 or self.bigram_dim <= 0:
+                raise ValueError("bigram_buckets and bigram_dim must be positive when bigram_mode != 'off'")
+            if not 0 <= self.bigram_bos_id < self.vocab_size:
+                raise ValueError("bigram_bos_id must be within [0, vocab_size)")
 
 
 class RotaryEmbedding(nn.Module):
@@ -252,6 +268,57 @@ class PLEInjection(nn.Module):
         return self.out_norm(update)
 
 
+class CausalBigramMemory(nn.Module):
+    """Hashed causal bigram embedding projected into layer-0 residual and PLE."""
+
+    def __init__(self, cfg: MiniPLEConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.bigram_embedding = nn.Embedding(cfg.bigram_buckets, cfg.bigram_dim)
+        self.bigram_norm = nn.RMSNorm(cfg.bigram_dim, eps=cfg.rms_eps)
+        self.bigram_res_proj = nn.Linear(cfg.bigram_dim, cfg.d_model, bias=False)
+        self.bigram_ple_proj = nn.Linear(
+            cfg.bigram_dim, cfg.n_layers * cfg.ple_dim, bias=False
+        )
+
+    def compute_bucket_ids(
+        self,
+        input_ids: torch.Tensor,
+        prev_token_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.cfg.bigram_mode == "causal":
+            b, t = input_ids.shape
+            if prev_token_ids is None:
+                start = input_ids.new_full((b, 1), self.cfg.bigram_bos_id)
+            else:
+                start = prev_token_ids.reshape(b, 1).to(
+                    device=input_ids.device, dtype=input_ids.dtype
+                )
+            prev = start if t == 1 else torch.cat((start, input_ids[:, :-1]), dim=1)
+            bos = input_ids.new_full((), self.cfg.bigram_bos_id)
+            prev = torch.where(input_ids == bos, bos, prev)
+            key_a, key_b = prev, input_ids
+        elif self.cfg.bigram_mode == "unigram_ablation":
+            key_a, key_b = input_ids, input_ids
+        else:
+            raise ValueError(f"Unsupported bigram_mode: {self.cfg.bigram_mode}")
+
+        return (
+            (key_a.to(torch.int64) * 36_313) ^ (key_b.to(torch.int64) * 27_191)
+        ) % self.cfg.bigram_buckets
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        target_dtype: torch.dtype,
+        prev_token_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        buckets = self.compute_bucket_ids(input_ids, prev_token_ids=prev_token_ids)
+        bi = MiniPLE._cast_embedding_activation(self.bigram_embedding(buckets))
+        bi = self.bigram_norm(bi).to(dtype=target_dtype)
+        return self.bigram_res_proj(bi), self.bigram_ple_proj(bi)
+
+
 class MiniPLEBlock(nn.Module):
     def __init__(self, cfg: MiniPLEConfig, is_local: bool):
         super().__init__()
@@ -297,6 +364,9 @@ class MiniPLE(nn.Module):
         self.ple_context_proj = nn.Linear(
             cfg.d_model, cfg.n_layers * cfg.ple_dim, bias=False
         )
+        self.bigram = (
+            CausalBigramMemory(cfg) if cfg.bigram_mode != "off" else None
+        )
 
         self.blocks = nn.ModuleList(
             [
@@ -332,9 +402,33 @@ class MiniPLE(nn.Module):
         for block in self.blocks:
             nn.init.zeros_(block.attn.out_proj.weight)
             nn.init.zeros_(block.mlp.fc2.weight)
+        if self.bigram is not None:
+            nn.init.zeros_(self.bigram.bigram_res_proj.weight)
+            nn.init.zeros_(self.bigram.bigram_ple_proj.weight)
 
     def num_parameters(self) -> int:
-        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+        unique = {id(p): p.numel() for p in self.parameters() if p.requires_grad}
+        return sum(unique.values())
+
+    def parameter_inventory(self) -> dict[str, int]:
+        unique_all = {id(p): p.numel() for p in self.parameters()}
+        unique_trainable = {
+            id(p): p.numel() for p in self.parameters() if p.requires_grad
+        }
+        total = sum(unique_all.values())
+        trainable = sum(unique_trainable.values())
+        bigram_params = (
+            sum({id(p): p.numel() for p in self.bigram.parameters()}.values())
+            if self.bigram is not None else 0
+        )
+        return {
+            "unique_total_during_training": total,
+            "trainable": trainable,
+            "active_per_token": total,
+            "auxiliary": 0,
+            "deployed": total,
+            "bigram_parameters": bigram_params,
+        }
 
     @staticmethod
     def _cast_embedding_activation(x: torch.Tensor) -> torch.Tensor:
@@ -358,8 +452,14 @@ class MiniPLE(nn.Module):
         )
         return (static + contextual) * (1.0 / math.sqrt(2.0))
 
-    def _decoder(self, input_ids: torch.Tensor, kv_cache=None, cache_lengths=None) -> torch.Tensor:
-        _, t = input_ids.shape
+    def _decoder(
+        self,
+        input_ids: torch.Tensor,
+        kv_cache=None,
+        cache_lengths=None,
+        prev_token_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        b, t = input_ids.shape
         if t > self.cfg.max_seq_len:
             raise ValueError(
                 f"sequence length {t} exceeds max_seq_len={self.cfg.max_seq_len}"
@@ -367,8 +467,17 @@ class MiniPLE(nn.Module):
 
         token_emb = self._cast_embedding_activation(self.token_embedding(input_ids))
         x = token_emb * math.sqrt(self.cfg.d_model)
+        ple_all = self._build_ple(input_ids, token_emb)
+        if self.bigram is not None:
+            bi_res, bi_ple = self.bigram(
+                input_ids, token_emb.dtype, prev_token_ids=prev_token_ids
+            )
+            x = x + bi_res.to(x.dtype)
+            ple_all = ple_all + bi_ple.view(
+                b, t, self.cfg.n_layers, self.cfg.ple_dim
+            ).to(ple_all.dtype)
         # Split once so backward assembles layer gradients together.
-        layer_ples = self._build_ple(input_ids, token_emb).unbind(dim=2)
+        layer_ples = ple_all.unbind(dim=2)
         mask = self.local_mask[:t, :t]
 
         for index, (block, layer_ple) in enumerate(zip(self.blocks, layer_ples)):
@@ -383,12 +492,20 @@ class MiniPLE(nn.Module):
             cache_lengths.add_(t)
         return hidden
 
-    def forward_cached(self, input_ids: torch.Tensor, kv_cache, cache_lengths) -> torch.Tensor:
+    def forward_cached(
+        self,
+        input_ids: torch.Tensor,
+        kv_cache,
+        cache_lengths,
+        prev_token_ids: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Append tokens to the inference cache and project only the final position.
 
         Use inference.KVGenerator to allocate caches and enforce context bounds.
         """
-        hidden = self._decoder(input_ids, kv_cache, cache_lengths)
+        hidden = self._decoder(
+            input_ids, kv_cache, cache_lengths, prev_token_ids=prev_token_ids
+        )
         return F.linear(hidden[:, -1], self.token_embedding.weight)
 
     @staticmethod
