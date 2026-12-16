@@ -1,6 +1,6 @@
 # Experiment proposal
 
-- Team / authors: MiniPLE Track A Team
+- Team / authors: Momen Medhat (2319133, momenmedhat.mm@gmail.com), Yakov Zagranichny (2236826, zagranichnyy.2236826@studenti.uniroma1.it), Rasul Novruzov (2308805, rasulnovruzov2005@gmail.com)
 - Primary track (A/B/C/D/E/F; specify D objective or F starting condition): **Track A — Quality at equal tokens**
 - One-sentence research question: Does augmenting MiniPLE's unigram-only token memory with a strictly causal hashed bigram embedding (`Bigram-PLE`) improve next-token validation cross-entropy at the fixed `2,999,910,400`-token budget?
 - Hypothesis and mechanism: Standard MiniPLE spends 38.49M parameters (`ple_embedding` + `ple_context_proj`, 26.3% of total weights) injecting per-layer features conditioned solely on the current token ID $x_t$, forcing early attention layers to reconstruct local 2-token subword/collocation patterns from scratch. Adding a deterministic hashed causal bigram table $E_{\text{bi}}\big((36313 \cdot x_{t-1} \oplus 27191 \cdot x_t) \bmod 65536\big)$ (`d_bi = 192`, resetting $x_{t-1} \leftarrow \text{BOS}$ at sequence start and `<|bos|>` document boundaries) projected via zero-initialized adapters into the layer-0 residual and all 18 PLE streams will extract richer local lexical representations per token and lower 3B validation CE.

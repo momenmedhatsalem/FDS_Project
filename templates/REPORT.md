@@ -1,5 +1,7 @@
 # Causal Bigram Token Memory (`Bigram-PLE`) for Equal-Token Pretraining (MiniPLE Track A)
 
+**Authors:** Momen Medhat (2319133, `momenmedhat.mm@gmail.com`), Yakov Zagranichny (2236826, `zagranichnyy.2236826@studenti.uniroma1.it`), Rasul Novruzov (2308805, `rasulnovruzov2005@gmail.com`) — Sapienza University of Rome, Foundations of Data Science.
+
 ## Question and claim
 
 - **Track:** Track A — Quality at equal tokens (`2,999,910,400` predicted tokens, scratch initialization, `seed = 1337`).
