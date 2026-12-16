@@ -29,8 +29,9 @@
 
 | Run | Change / hypothesis | Seed | Tokens | GPU-hours | Result / status | Next decision |
 |---|---|---:|---:|---:|---|---|
-| pilot_control | Unchanged baseline pilot | 1337 | 131,072,000 | — | pending | Verify throughput & VRAM |
-| pilot_candidate | Bigram-PLE (`causal`, `B=65536, d=192`) pilot | 1337 | 131,072,000 | — | pending | Gate full 3B launch |
-| control | Fresh matched baseline (`--bigram-mode off`) | 1337 | 2,999,910,400 | — | pending | Reference CE |
-| candidate | Bigram-PLE (`--bigram-mode causal`) | 1337 | 2,999,910,400 | — | pending | Compare vs Control |
-| ablation | Unigram-Hash (`--bigram-mode unigram_ablation`) | 1337 | 2,999,910,400 | — | pending | Isolate causal bigram |
+| smoke_cuda_eval | CUDA FlashAttn+Liger `evaluate_loss.py` & `evaluate.py --limit 2` | 1337 | 163,840 | 0.02 | PASS (finite loss, 0 errors) | Launch 3B runs |
+| candidate_attempt1 | Bigram-PLE (`causal`) before `muon.py` Dynamo fix | 1337 | 0 | 0.08 | Failed at step 1 (`cache_size_limit=8`) & auto-stopped | Fixed in `muon.py` (`de32ff6`) |
+| control_3b_s1337 | Fresh matched baseline (`--bigram-mode off`, `146.50M`) | 1337 | 2,999,910,400 | 10.25 | **Complete:** Val CE `3.010630` (PPL `20.300`) | Baseline control |
+| candidate_3b_s1337 | Bigram-PLE (`--bigram-mode causal`, `159.42M`) | 1337 | 2,999,910,400 | 10.52 | **Complete:** Val CE **`2.996222`** (PPL **`20.010`**, `-0.0144` vs ctrl) | Primary Track A win |
+| ablation_3b_s1337 | Unigram-Hash (`--bigram-mode unigram_ablation`, `159.42M`) | 1337 | 2,999,910,400 | 10.36 | **Complete:** Val CE `3.007987` (PPL `20.247`, `-0.0026` vs ctrl) | Confirms 81.7% causal bigram gain |
+
